@@ -1,0 +1,14 @@
+{
+  "name": "Wortpaar",
+  "short_name": "Wortpaar",
+  "description": "German Kollokationen, a few minutes a day.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#EDF0F8",
+  "theme_color": "#EDF0F8",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
