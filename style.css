@@ -190,6 +190,16 @@ textarea:focus, .field input:focus { border-color: var(--verb); outline: none; }
 .seg button { flex: 1; min-height: 46px; border-radius: 12px; box-shadow: inset 0 0 0 2px var(--line); font-weight: 600; }
 .seg button[aria-pressed="true"] { background: var(--verb); color: var(--on-verb); box-shadow: none; }
 
+.flash { width: 100%; cursor: pointer; }
+.flash.front { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; min-height: 320px; }
+.face { font: 700 40px/1.2 var(--round); text-align: center; overflow-wrap: anywhere; }
+.face:not(.v) { font-size: 30px; }
+.flash.turn { animation: turn .28s ease-out; }
+@keyframes turn { from { transform: perspective(900px) rotateY(80deg); } }
+.backs { border-top: 1px solid var(--line); padding-top: 16px; }
+.cardfoot { position: sticky; bottom: calc(57px + env(safe-area-inset-bottom)); display: flex; gap: 12px; padding: 12px 0; background: var(--bg); }
+@media (prefers-reduced-motion: reduce) { .flash.turn { animation: none; } }
+
 #toast {
   position: fixed; left: 20px; right: 20px; bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 9;
   max-width: 520px; margin: 0 auto; padding: 13px 18px; border-radius: 14px; background: var(--ink); color: var(--bg);
