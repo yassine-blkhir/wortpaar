@@ -42,7 +42,7 @@ function toast(msg) {
 }
 
 /* ---------- saved state ---------- */
-const blank = () => ({ v: 1, prog: {}, own: [], sent: [], days: {}, set: { rate: 0.9, auto: true }, exported: 0 });
+const blank = () => ({ v: 1, prog: {}, own: [], sent: [], days: {}, set: { rate: 0.9, auto: true, front: 'verb' }, exported: 0 });
 
 /* Rebuilds a state object field by field, so a damaged or foreign file cannot break the app. */
 function clean(raw) {
@@ -56,7 +56,7 @@ function clean(raw) {
   for (const o of Array.isArray(raw.sent) ? raw.sent : []) if (o && str(o.text))
     s.sent.push({ day: num(o.day, today()), phrase: str(o.phrase), text: str(o.text) });
   for (const [d, n] of Object.entries(raw.days || {})) if (Number.isFinite(+d) && Number.isFinite(n)) s.days[d] = n;
-  if (raw.set) { s.set.rate = Math.min(1.2, Math.max(0.5, num(raw.set.rate, 0.9))); s.set.auto = raw.set.auto !== false; }
+  if (raw.set) { s.set.rate = Math.min(1.2, Math.max(0.5, num(raw.set.rate, 0.9))); s.set.auto = raw.set.auto !== false; s.set.front = raw.set.front === 'phrase' ? 'phrase' : 'verb'; }
   s.exported = num(raw.exported, 0);
   return s;
 }
@@ -377,11 +377,32 @@ function finish() {
 }
 
 /* ---------- words ---------- */
-let query = '';
+let query = '', view = 'cards', D = null;
+const seg = (act, items, on) => `<div class="seg">${items.map(([v, l]) => `<button data-act="${act}" data-v="${v}" aria-pressed="${v === on}">${l}</button>`).join('')}</div>`;
 function wordsScreen() {
-  show(`<div class="row between"><h1>Words</h1><button class="link" data-act="add">Add my own</button></div>
+  const top = `<div class="row between"><h1>Words</h1><button class="link" data-act="add">Add my own</button></div>${seg('view', [['cards', 'Cards'], ['list', 'List']], view)}`;
+  if (view === 'cards') return cards(top);
+  show(`${top}
     <label class="field"><span>Search</span><input id="q" type="search" value="${esc(query)}" autocomplete="off" autocorrect="off" autocapitalize="off"></label><div id="res" class="stack"></div>`);
   drawWords();
+}
+
+/* flashcards: for browsing and thinking, they do not change the review dates */
+function newDeck(level) {
+  D = { level, q: shuffle(all().filter(e => level === 'All' || e.level === level).map(e => e.id)), flipped: false, known: 0, moved: false };
+}
+function cards(top) {
+  if (!D) newDeck('All');
+  D.q = D.q.filter(byId);
+  const levels = [['All', 'All'], ['B1+', 'B1+'], ['B2', 'B2']].concat(st.own.length ? [['My words', 'Mine']] : []);
+  const e = byId(D.q[0]), verbOnly = st.set.front === 'verb' && e && e.p2, turn = D.moved ? 'turn' : '';
+  D.moved = false;
+  const body = !e ? `<div class="card stack"><h2>All cards done</h2><p>You knew ${plural(D.known, 'card')}.</p><button class="btn" data-act="deck" data-v="${D.level}">Shuffle and start again</button></div>`
+    : D.flipped ? `<div class="card stack flash ${turn}" data-act="flip">${head(e)}<div class="backs">${examples(e)}</div></div>
+      <div class="cardfoot"><button class="btn quiet" data-act="again">Again</button><button class="btn" data-act="knew">I knew it</button></div>`
+    : `<button class="card flash front ${turn}" data-act="flip"><span class="face ${verbOnly ? 'v' : ''}" lang="de">${esc(verbOnly ? e.p2 : phraseOf(e))}</span><span class="soft">Tap to turn over</span></button>
+      <div class="row between small"><span class="soft">${plural(D.q.length, 'card')} left</span><button class="link" data-act="front">${st.set.front === 'verb' ? 'Show the whole phrase' : 'Show only the verb'}</button></div>`;
+  show(`${top}${seg('deck', levels, D.level)}${body}`);
 }
 function drawWords() {
   const q = norm(query), t = today();
@@ -442,6 +463,7 @@ function saveOwn() {
   const o = { id: F.id || 'own-' + Date.now().toString(36), phrase, da, en, de: m, de2: m2 };
   const k = st.own.findIndex(x => x.id === o.id);
   if (k >= 0) st.own[k] = o; else st.own.unshift(o);
+  D = null; /* the next deck includes it */
   if (save()) toast(k >= 0 ? 'Saved' : 'Added. It comes first in your next new entries.');
   tab = 'words'; openEntry(o.id);
 }
@@ -507,6 +529,11 @@ const ACT = {
   skipwrite: () => { S.writes = MAX_WRITE; next(); },
   rate: b => { S.res = b.dataset.r; cont(); },
   accept: () => { S.res = 'right'; cont(); },
+  view: b => { view = b.dataset.v; wordsScreen(); }, deck: b => { newDeck(b.dataset.v); wordsScreen(); },
+  front: () => { st.set.front = st.set.front === 'verb' ? 'phrase' : 'verb'; save(); wordsScreen(); },
+  flip: () => { D.flipped = !D.flipped; D.moved = true; wordsScreen(); if (D.flipped && st.set.auto && canHear()) say(phraseOf(byId(D.q[0]))); },
+  knew: () => { D.q.shift(); D.known++; D.flipped = false; wordsScreen(); },
+  again: () => { const id = D.q.shift(); D.q.splice(Math.min(5, D.q.length), 0, id); D.flipped = false; wordsScreen(); },
   add: () => form(), edit: b => form(b.dataset.id), open: b => openEntry(b.dataset.id),
   gapword: b => { F.idx = +b.dataset.i; F.touched = true; drawGapWords(); },
   saveown: saveOwn,
