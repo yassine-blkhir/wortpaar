@@ -200,6 +200,22 @@ textarea:focus, .field input:focus { border-color: var(--verb); outline: none; }
 .cardfoot { position: sticky; bottom: calc(57px + env(safe-area-inset-bottom)); display: flex; gap: 12px; padding: 12px 0; background: var(--bg); }
 @media (prefers-reduced-motion: reduce) { .flash.turn { animation: none; } }
 
+/* Previous and Skip */
+.step { flex: none; min-height: 44px; padding: 0; color: var(--verb-ink); font-weight: 600; }
+.step[disabled] { visibility: hidden; }
+.rate .btn[aria-pressed="true"] { background: var(--verb); color: var(--on-verb); box-shadow: none; }
+
+/* corrections */
+.fix > * + * { margin-top: 6px; }
+.fix .de { font-size: 19px; line-height: 1.4; overflow-wrap: anywhere; }
+.fix .soft { margin-top: 12px; }
+.fix .why { margin-top: 10px; }
+.fb.fix { margin-bottom: 0; }
+.link.danger { color: var(--bad); }
+.plain { list-style: none; margin-bottom: 0; padding: 0; overflow-wrap: anywhere; }
+.plain li { padding: 12px 0; border-top: 1px solid var(--line); }
+a { color: var(--verb-ink); font-weight: 600; }
+
 #toast {
   position: fixed; left: 20px; right: 20px; bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 9;
   max-width: 520px; margin: 0 auto; padding: 13px 18px; border-radius: 14px; background: var(--ink); color: var(--bg);
