@@ -3,7 +3,8 @@
 
 const NEW_PER_DAY = 8, MAX_REVIEWS = 16, MAX_WRITE = 2, SOFT_LIMIT_MIN = 15, KEY = 'wortpaar.v1';
 const API_KEY = 'wortpaar.gemini'; /* the Gemini key has its own place, so it can never get into a backup */
-const MODEL = 'gemini-3.8-flash', MAX_BATCH = 80;
+const MODEL = 'gemini-3.8-flash', MAX_BATCH = 80, MAX_NEW = 12;
+const REDE = 'Redewendungen', REDE_REVIEWS = 5; /* places in the daily reviews that Redewendungen can always have */
 const $ = s => document.querySelector(s);
 const app = $('#app');
 
@@ -45,9 +46,10 @@ function toast(msg) {
 
 /* ---------- saved state ---------- */
 const VERDICT = { correct: ['right', 'Correct'], small_mistake: ['almost', 'Small mistake'], wrong: ['wrong', 'Wrong'] };
-const TITLES = { gap: 'Fill the gap', choose: 'Which verb fits?', order: 'Put the sentence in order', listen: 'Listen and type', write: 'Write your own sentence' };
+const TITLES = { gap: 'Fill the gap', choose: 'Which verb fits?', order: 'Put the sentence in order', listen: 'Listen and type', write: 'Write your own sentence', meaning: 'Guess the meaning', complete: 'Complete the expression', situation: 'Choose the right situation' };
+const isGap = t => t === 'gap' || t === 'complete';
 const modelName = x => { const m = String(x || '').trim().replace(/^models\//, ''); return /^[\w.-]{1,80}$/.test(m) ? m : ''; };
-const blank = () => ({ v: 1, prog: {}, own: [], sent: [], days: {}, set: { rate: 0.9, auto: true, front: 'verb', model: MODEL }, ans: [], log: {}, mist: [], exported: 0 });
+const blank = () => ({ v: 1, prog: {}, own: [], sent: [], days: {}, set: { rate: 0.9, auto: true, front: 'verb', model: MODEL, verbs: NEW_PER_DAY, rede: 3 }, ans: [], log: {}, mist: [], exported: 0 });
 
 /* Rebuilds a state object field by field, so a damaged or foreign file cannot break the app. */
 function clean(raw) {
@@ -63,6 +65,7 @@ function clean(raw) {
   for (const [d, n] of Object.entries(raw.days || {})) if (Number.isFinite(+d) && Number.isFinite(n)) s.days[d] = n;
   if (raw.set) { s.set.rate = Math.min(1.2, Math.max(0.5, num(raw.set.rate, 0.9))); s.set.auto = raw.set.auto !== false; s.set.front = raw.set.front === 'phrase' ? 'phrase' : 'verb'; }
   if (raw.set) s.set.model = modelName(raw.set.model) || MODEL;
+  if (raw.set) for (const k of ['verbs', 'rede']) s.set[k] = Math.round(Math.min(MAX_NEW, Math.max(0, num(raw.set[k], s.set[k]))));
   const RES = ['right', 'almost', 'wrong'], obj = x => (x && typeof x === 'object' ? x : {});
   const fix = f => (f && VERDICT[f.v] ? { v: f.v, de: str(f.de), why: str(f.why), nat: str(f.nat) } : null);
   for (const a of Array.isArray(raw.ans) ? raw.ans : []) if (a && str(a.id) && str(a.text) && TITLES[a.type])
@@ -90,6 +93,8 @@ const BUILTIN = Array.isArray(window.ENTRIES) ? window.ENTRIES.map(e => {
   return { id: e.id, level: e.level, p1, p2, use: e.use || '', en: e.en, da: e.da, wrong: e.wrong || [],
     s: [Object.assign({ label: 'Academic' }, e.academic), Object.assign({ label: 'Everyday' }, e.everyday)] };
 }) : [];
+for (const r of Array.isArray(window.REDEWENDUNGEN) ? window.REDEWENDUNGEN : [])
+  BUILTIN.push(Object.assign({}, r, { level: REDE, rede: true, p1: r.phrase, p2: '', use: r.use || '', wrong: [], s: r.ex.map((x, i) => Object.assign({ label: 'Example ' + (i + 1) }, x)) }));
 function fromOwn(o) {
   const w = o.phrase.trim().split(/\s+/), s = [{ label: 'Everyday', de: o.de, en: '', da: '' }];
   if (o.de2) s.unshift({ label: 'Academic', de: o.de2, en: '', da: '' });
@@ -145,12 +150,22 @@ function tidy() {
   st.ans = st.ans.filter(a => !drop.has(a));
   st.mist = st.mist.filter(m => st.prog[m.id] && st.prog[m.id].ivl < 8);
 }
+/* puts the items of b evenly between the items of a */
+function spread(a, b) {
+  const out = []; let k = 0;
+  a.forEach((x, i) => { while (k < b.length && (k + 0.5) / b.length <= i / a.length) out.push(b[k++]); out.push(x); });
+  return out.concat(b.slice(k));
+}
 function plan() {
   const t = today(), list = all();
-  const learnedToday = list.filter(e => st.prog[e.id] && st.prog[e.id].first === t).length;
+  const news = (rede, n) => {
+    const x = list.filter(e => !!e.rede === rede), done = x.filter(e => st.prog[e.id] && st.prog[e.id].first === t).length;
+    return x.filter(e => !st.prog[e.id]).slice(0, Math.max(0, n - done));
+  };
   const due = list.filter(e => st.prog[e.id] && st.prog[e.id].due <= t).sort((a, b) => isMistake(b.id) - isMistake(a.id) || st.prog[a.id].due - st.prog[b.id].due);
-  const fresh = list.filter(e => !st.prog[e.id]).slice(0, Math.max(0, NEW_PER_DAY - learnedToday));
-  return { due, fresh, reviews: due.slice(0, MAX_REVIEWS) };
+  const verbs = news(false, st.set.verbs), rede = news(true, st.set.rede), dueR = due.filter(e => e.rede), dueV = due.filter(e => !e.rede);
+  const nR = Math.min(dueR.length, Math.max(REDE_REVIEWS, MAX_REVIEWS - dueV.length));
+  return { due, verbs, rede, fresh: verbs.concat(rede), reviews: spread(dueV.slice(0, MAX_REVIEWS - nR), dueR.slice(0, nR)) };
 }
 const minutes = p => Math.max(1, Math.round((p.fresh.length * (22 + 2 * 24) + p.reviews.length * 22) / 60));
 
@@ -186,7 +201,11 @@ function pair(e, mode) {
 const meaning = e => `<div class="hint">${e.da ? `<p>${esc(e.da)}</p>` : ''}${e.en ? `<p>${esc(e.en)}</p>` : ''}</div>`;
 const head = (e, mode) => `${pair(e, mode)}<div class="row between"><div>${e.use ? `<p lang="de"><b>${esc(e.use)}</b></p>` : ''}${meaning(e)}</div>${audioBtn(phraseOf(e))}</div>`;
 const translation = (e, s) => (s.en || s.da) ? meaning(s) : meaning(e);
-const examples = e => e.s.map(s => `<div class="example"><div class="row between"><span class="label">${s.label}</span></div>
+const examples = e => sentences(e) + (e.rede ? details(e) : '');
+const details = e => `<div class="example"><span class="label">Dialogue</span>${e.dia.map((x, i) => `<div class="row between"><p class="de" lang="de"><span class="soft">${'AB'[i]}:</span> ${esc(x)}</p>${audioBtn(x)}</div>`).join('')}</div>
+  <dl class="example facts">${[['Literally', e.lit], ['Tone', e.tone.join(', ')], ['Say it to', e.who], ['Region', e.region]].filter(x => x[1]).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}
+  <dt>Checked in</dt><dd><a href="${esc(e.src)}" target="_blank" rel="noopener noreferrer">${/duden/.test(e.src) ? 'Duden' : /dwds/.test(e.src) ? 'DWDS' : 'Redensarten-Index'}</a></dd></dl>`;
+const sentences = e => e.s.map(s => `<div class="example"><div class="row between"><span class="label">${s.label}</span></div>
   <div class="row between"><p class="de" lang="de">${marked(s.de)}</p>${audioBtn(strip(s.de))}</div>${s.en || s.da ? meaning(s) : ''}</div>`).join('');
 
 /* ---------- screens ---------- */
@@ -211,7 +230,8 @@ function home() {
     `<div class="day ${st.days[d] ? 'done' : ''} ${d === t ? 'today' : ''}"><i></i>${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(d * 864e5).getUTCDay()]}</div>`).join('');
   const inSafari = 'standalone' in navigator && !navigator.standalone;
   const needBackup = Object.keys(st.prog).length >= 8 && t - st.exported > 14;
-  const what = [n && plural(n, 'new entry').replace('entrys', 'entries'), r && plural(r, 'review')].filter(Boolean).join(' and ');
+  const parts = [p.verbs.length && plural(p.verbs.length, 'new verb card'), p.rede.length && `${p.rede.length} new Redewendung${p.rede.length === 1 ? '' : 'en'}`, r && plural(r, 'review')].filter(Boolean);
+  const what = parts.length > 2 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : parts.join(' and ');
   show(`<h1>Today</h1>
   ${inSafari ? '<p class="note">Before you start: tap Share, then “Add to Home Screen”, and open Wortpaar from its icon. Safari and the icon save progress separately.</p>' : ''}
   ${BUILTIN.length ? '' : '<p class="note">entries.js could not be read. Check the last change you made to it, usually a missing comma or quote.</p>'}
@@ -225,15 +245,20 @@ function home() {
   ${waiting().length ? `<section class="card stack"><h2>${plural(waiting().length, 'answer')} to correct</h2><button class="btn quiet" data-act="corrections">Open corrections</button></section>` : ''}
   <section class="card stack"><h2>Last 7 days</h2><div class="week">${week}</div></section>
   <section class="card stack"><h2>Entries started</h2>
-    ${['B1+', 'B2'].filter(total).map(l => `<div><div class="row between small"><span>${l}</span><span class="soft">${learned(l)} of ${total(l)}</span></div><div class="bar"><b style="width:${100 * learned(l) / total(l)}%"></b></div></div>`).join('')}
+    ${['B1+', 'B2', REDE].filter(total).map(l => `<div><div class="row between small"><span>${l}</span><span class="soft">${learned(l)} of ${total(l)}</span></div><div class="bar"><b style="width:${100 * learned(l) / total(l)}%"></b></div></div>`).join('')}
   </section>
   ${needBackup ? '<p class="note">Your progress exists only on this phone. <button class="link" data-act="export">Export a backup</button></p>' : ''}`);
 }
 
 /* ---------- session ---------- */
 function buildQueue(p) {
-  const q = [], reviews = shuffle(p.reviews).map(e => ({ kind: 'review', id: e.id })), pairs = [];
-  for (let i = 0; i < p.fresh.length; i += 2) pairs.push(p.fresh.slice(i, i + 2));
+  const q = [], mixed = spread(shuffle(p.reviews.filter(e => !e.rede)), shuffle(p.reviews.filter(e => e.rede)));
+  const reviews = mixed.map(e => ({ kind: 'review', id: e.id })), two = [];
+  for (let i = 0; i < p.verbs.length; i += 2) two.push(p.verbs.slice(i, i + 2));
+  /* a new Redewendung joins a group of verb cards, so other cards come between seeing it and answering it */
+  if (two.length) p.rede.forEach((e, i) => two[Math.floor((i + 0.5) / p.rede.length * two.length)].push(e));
+  else for (let i = 0; i < p.rede.length; i += 2) two.push(p.rede.slice(i, i + 2));
+  const pairs = two;
   const share = Math.ceil(reviews.length / (pairs.length + 1));
   q.push(...reviews.splice(0, share));
   pairs.forEach((two, k) => {
@@ -245,26 +270,31 @@ function buildQueue(p) {
   return q.concat(reviews);
 }
 function startSession(queue, practice) {
-  S = { sid: Date.now().toString(36), q: queue, i: 0, last: null, used: {}, seen: {}, writes: 0, answers: 0, hist: [], back: null, stash: null, practice: !!practice, mute: false, ms: 0, t0: Date.now(), nagged: false };
+  S = { sid: Date.now().toString(36), q: queue, i: 0, last: null, used: {}, usedR: {}, seen: {}, writes: 0, answers: 0, hist: [], back: null, stash: null, practice: !!practice, mute: false, ms: 0, t0: Date.now(), nagged: false };
   next();
 }
 /* Chooses the exercise. Never the same type as the one before; prefers the types used least today. */
 const wordCount = s => strip(s.de).split(/\s+/).length;
 const orderable = e => e.s.filter(s => wordCount(s) >= 3 && wordCount(s) <= 14);
 function pickType(e, item) {
+  if (e.rede) return least(e, ['meaning', 'complete', 'situation'].concat(item.kind !== 'first' && !S.redeWrite ? ['write'] : []));
   const p = st.prog[e.id], ok = ['gap'];
   if (e.wrong.length === 3 && e.p2 && item.kind !== 'second' && !(p && p.ivl >= 8)) ok.push('choose');
   if (orderable(e).length) ok.push('order');
   if (item.kind !== 'first' && canHear() && !S.mute) ok.push('listen');
   if (item.kind !== 'first' && S.writes < MAX_WRITE) ok.push('write');
+  return least(e, ok);
+}
+function least(e, ok) {
   let c = ok.filter(x => x !== S.last);
   if (!c.length) c = ['write'];
   const other = c.filter(x => x !== S.seen[e.id]);
   if (other.length) c = other;
-  const least = Math.min(...c.map(x => S.used[x] || 0));
-  c = c.filter(x => (S.used[x] || 0) === least);
+  const used = e.rede ? S.usedR : S.used, min = Math.min(...c.map(x => used[x] || 0));
+  c = c.filter(x => (used[x] || 0) === min);
   return c[Math.floor(Math.random() * c.length)];
 }
+const REDE_PROMPTS = ['Write what you would say to a friend.', 'Write about something that happened to you.', 'Write a short answer to somebody in your family.', 'Write about your day.'];
 const PROMPTS = ['Write about your studies or your work.', 'Use “weil” or “da”.', 'Use “obwohl”.', 'Write it in the Perfekt.', 'Write a question.', 'Use a modal verb (können, müssen, sollen …).', 'Write about someone you know.', 'Use “wenn” or “falls”.', 'Write about a plan for next year.', 'Use “deshalb” or “trotzdem”.'];
 
 const frame = (title, body, foot, typing, noSkip) => {
@@ -281,13 +311,14 @@ function next() {
   const item = S.q[S.i], e = byId(item.id);
   S.e = e; S.res = null; S.type = null; S.aid = ''; S.given = '';
   if (item.kind === 'intro') {
-    frame('New', `<div class="card stack">${head(e, 'join')}</div><div class="card">${examples(e)}</div>`,
+    frame(e.rede ? 'New Redewendung' : 'New', `<div class="card stack">${head(e, 'join')}</div><div class="card">${examples(e)}</div>`,
       '<button class="btn" data-act="cont">Continue</button>');
+    if (e.rede) app.classList.add('tall');
     if (st.set.auto && canHear()) say(phraseOf(e));
     return;
   }
   S.type = pickType(e, item);
-  ({ gap, choose, order, listen, write })[S.type](e);
+  ({ gap, choose, order, listen, write, complete: gap, meaning: guess, situation: guess })[S.type](e);
 }
 const pickSentence = e => e.s[Math.floor(Math.random() * e.s.length)];
 const KEYS = `<div class="keys" aria-label="German letters">${['ä', 'ö', 'ü', 'ß'].map(k => `<button data-act="key" data-k="${k}">${k}</button>`).join('')}</div>`;
@@ -299,7 +330,14 @@ function gap(e) {
   const re = useNoun ? /\[(.+?)\]/ : /\{(.+?)\}/;
   S.answer = s.de.match(re)[1]; S.ask = strip(s.de.replace(re, '___'));
   const html = esc(s.de).replace(re, `<input class="slot" id="in" style="width:${Math.max(7, S.answer.length + 3)}ch" placeholder="${esc(S.answer[0])}…" aria-label="Missing word" autocapitalize="off" enterkeyhint="done" ${TYPE_ATTR}>`).replace(/[\[\]{}]/g, '');
-  frame(TITLES.gap, `<p class="sentence" lang="de">${html}</p>${translation(e, s)}${KEYS}`, '<button class="btn" data-act="check">Check</button>', true);
+  frame(TITLES[S.type], `<p class="sentence" lang="de">${html}</p>${translation(e, s)}${KEYS}`, '<button class="btn" data-act="check">Check</button>', true);
+}
+/* Redewendungen: guess the meaning, choose the right situation */
+function guess(e) {
+  S.s = pickSentence(e); S.right = S.type === 'meaning' ? e.en : e.sit;
+  S.opts = shuffle([S.right].concat(S.type === 'meaning' ? e.not : e.sitNot));
+  frame(TITLES[S.type], `<div class="row between">${pair(e)}${audioBtn(phraseOf(e))}</div><p>${S.type === 'meaning' ? 'What does it mean?' : 'When do you say it?'}</p>
+    <div class="options one">${S.opts.map((o, i) => `<button data-act="guess" data-i="${i}">${esc(o)}</button>`).join('')}</div>`, '');
 }
 function choose(e) {
   S.s = pickSentence(e);
@@ -330,7 +368,7 @@ function listen(e) {
   say(plain);
 }
 function write(e) {
-  S.s = everyday(e); S.ask = PROMPTS[Math.floor(Math.random() * PROMPTS.length)];
+  S.s = everyday(e); S.ask = e.rede ? REDE_PROMPTS[Math.floor(Math.random() * REDE_PROMPTS.length)] : PROMPTS[Math.floor(Math.random() * PROMPTS.length)];
   frame(TITLES.write, `${head(e)}<p><b>${S.ask}</b></p>
     <textarea id="in" rows="3" aria-label="Your sentence" placeholder="Your sentence in German" lang="de" autocapitalize="sentences"></textarea>`,
     '<button class="btn" data-act="check">Compare</button><button class="link" data-act="skipwrite">Give me a different exercise</button>', true);
@@ -338,7 +376,7 @@ function write(e) {
 
 /* typed answers are saved at once, before any rating */
 function keepAnswer(e, val) {
-  const plain = strip(S.s.de), gapped = S.type === 'gap';
+  const plain = strip(S.s.de), gapped = isGap(S.type);
   S.aid = S.sid + '-' + (++S.answers);
   S.given = gapped ? S.ask.replace('___', () => val) : val;
   st.ans.push({ id: S.aid, sid: S.sid, eid: e.id, type: S.type, day: today(), phrase: phraseOf(e), en: e.en || e.da, ask: S.type === 'listen' ? '' : S.ask,
@@ -350,12 +388,12 @@ function check() {
   const e = S.e, input = $('#in'), val = input ? input.value.trim() : '';
   if (input && !val) { toast('Type an answer first.'); return; }
   if (input) { input.blur(); input.readOnly = true; keepAnswer(e, val); }
-  if (S.type === 'gap') {
-    const a = norm(val), b = norm(S.answer);
+  if (isGap(S.type)) {
+    const a = norm(val), other = (e.alt || []).find(x => norm(x) === a), b = other ? a : norm(S.answer);
     let res = 'wrong', extra = '';
     if (a === b) {
       res = 'right';
-      if (S.answer[0] !== S.answer[0].toLowerCase() && val[0] === val[0].toLowerCase()) extra = 'Write it with a capital letter: ' + S.answer;
+      if (!other && S.answer[0] !== S.answer[0].toLowerCase() && val[0] === val[0].toLowerCase()) extra = 'Write it with a capital letter: ' + S.answer;
     } else if (b.length >= 5 && distance(a, b) === 1) { res = 'almost'; extra = `You wrote “${val}”. Check the spelling and the ending.`; }
     else extra = `You wrote “${val}”.`;
     return feedback(res, extra, true);
@@ -395,7 +433,8 @@ function feedback(res, extra, canOverride, html) {
   const e = S.e, label = { right: 'Richtig!', almost: 'Almost', wrong: 'Not quite' }[res], plain = strip(S.s.de);
   $('#foot').innerHTML = `<div class="fb ${res}" role="status"><h2>${label}</h2>${extra ? `<p>${esc(extra)}</p>` : ''}
     <div class="row between"><p class="de" lang="de">${html || marked(S.s.de)}</p>${audioBtn(plain)}</div>
-    ${S.type === 'choose' || S.type === 'listen' ? translation(e, S.s) : ''}
+    ${['choose', 'listen', 'meaning', 'situation'].includes(S.type) ? translation(e, S.s) : ''}
+    ${e.rede && S.type !== 'complete' ? `<p style="margin-top:6px">${esc(e.en)}</p>` : ''}
     ${S.type === 'choose' ? '' : `<p style="margin-top:6px" lang="de"><b>${esc(phraseOf(e))}</b>${e.use ? ' ' + esc(e.use) : ''}</p>`}</div>
     <button class="btn" data-act="cont">Continue</button>
     ${canOverride && res !== 'right' ? '<button class="link" data-act="accept">My answer is also correct</button>' : ''}`;
@@ -416,8 +455,8 @@ function commit() {
     h.k = rateNew(S.sid, S.practice, item.id, S.res, S.aid);
     st.days[today()] = (st.days[today()] || 0) + 1;
     save();
-    S.last = S.type; S.seen[item.id] = S.type; S.used[S.type] = (S.used[S.type] || 0) + 1;
-    if (S.type === 'write') S.writes++;
+    S.last = S.type; S.seen[item.id] = S.type; const used = S.e.rede ? S.usedR : S.used; used[S.type] = (used[S.type] || 0) + 1;
+    if (S.type === 'write') { if (S.e.rede) S.redeWrite = true; else S.writes++; } /* Redewendungen have their own one per session */
     if (S.res === 'wrong') addRetry(h, S.i + 4);
   }
   S.hist = S.hist.filter(x => !(x.skip && x.item === item));
@@ -519,8 +558,9 @@ function finish() {
 const RULES = `You correct German sentences from a learner (level B1+ to B2) who speaks Moroccan Darija and English.
 Exercises:
 - gap: the learner filled in "___" in the task. "answer" is only the missing word. Accept every word that makes a correct and natural German sentence, not only the expected one.
+- complete: like gap, but the missing word belongs to a fixed expression. Accept only words with which the expression really exists in German.
 - listen: the learner typed a sentence they heard. Compare it with "expected". Ignore punctuation, and accept ae/oe/ue/ss for ä/ö/ü/ß.
-- write: the learner wrote their own sentence with the collocation. There is no expected answer. Accept every correct sentence that uses the collocation in any form.
+- write: the learner wrote their own sentence with the collocation or idiom. There is no expected answer. Accept every correct sentence that uses it in any form and with the right meaning.
 verdict: "correct" = no mistake. "small_mistake" = spelling, capital letter, ending, article or punctuation, but the sentence is understandable and well built. "wrong" = wrong verb, wrong word order, wrong tense or wrong meaning.
 corrected: the full correct German sentence. Change as little as possible. For gap, the full sentence with the learner's word if it is correct.
 reason: one or two short sentences in Moroccan Darija written in Latin letters (with 3, 7, 9 as Moroccans type it). Not Standard Arabic, French or English. German grammar words may stay German. If it is correct, say briefly why.
@@ -614,7 +654,7 @@ function applyFixes(list, out) {
   tidy(); save();
   return done;
 }
-const shownText = a => (a.type === 'gap' ? a.ask.replace('___', () => a.text) : a.text);
+const shownText = a => (isGap(a.type) ? a.ask.replace('___', () => a.text) : a.text);
 const fixLines = (text, f) => `<p class="soft small">You wrote</p><p class="de" lang="de">${esc(text)}</p>
   <p class="soft small">Corrected</p><div class="row between"><p class="de" lang="de"><b>${esc(f.de)}</b></p>${audioBtn(f.de)}</div>
   ${f.why ? `<p class="why">${esc(f.why)}</p>` : ''}${f.nat ? `<p class="soft small">More natural</p><p class="de" lang="de">${esc(f.nat)}</p>` : ''}`;
@@ -670,21 +710,21 @@ function newDeck(level) {
 function cards(top) {
   if (!D) newDeck('All');
   D.q = D.q.filter(byId);
-  const levels = [['All', 'All'], ['B1+', 'B1+'], ['B2', 'B2']].concat(st.own.length ? [['My words', 'Mine']] : []);
+  const levels = [['All', 'All'], ['B1+', 'B1+'], ['B2', 'B2']].concat(st.own.length ? [['My words', 'Mine']] : [], [[REDE, REDE]]);
   const e = byId(D.q[0]), verbOnly = st.set.front === 'verb' && e && e.p2, turn = D.moved ? 'turn' : '';
   D.moved = false;
   const body = !e ? `<div class="card stack"><h2>All cards done</h2><p>You knew ${plural(D.known, 'card')}.</p><button class="btn" data-act="deck" data-v="${D.level}">Shuffle and start again</button></div>`
     : D.flipped ? `<div class="card stack flash ${turn}" data-act="flip">${head(e)}<div class="backs">${examples(e)}</div></div>
       <div class="cardfoot"><button class="btn quiet" data-act="again">Again</button><button class="btn" data-act="knew">I knew it</button></div>`
     : `<button class="card flash front ${turn}" data-act="flip"><span class="face ${verbOnly ? 'v' : ''}" lang="de">${esc(verbOnly ? e.p2 : phraseOf(e))}</span><span class="soft">Tap to turn over</span></button>
-      <div class="row between small"><span class="soft">${plural(D.q.length, 'card')} left</span><button class="link" data-act="front">${st.set.front === 'verb' ? 'Show the whole phrase' : 'Show only the verb'}</button></div>`;
-  show(`${top}${seg('deck', levels, D.level)}${body}`);
+      <div class="row between small"><span class="soft">${plural(D.q.length, 'card')} left</span>${e.p2 ? `<button class="link" data-act="front">${st.set.front === 'verb' ? 'Show the whole phrase' : 'Show only the verb'}</button>` : ''}</div>`;
+  show(`${top}<div class="decks">${seg('deck', levels, D.level)}</div>${body}`);
 }
 function drawWords() {
   const q = norm(query), t = today();
   const status = e => { const p = st.prog[e.id]; if (!p) return 'Not started'; const d = p.due - t; return d <= 0 ? 'Review due' : d === 1 ? 'Review tomorrow' : `Review in ${d} days`; };
   const hits = all().filter(e => !q || norm([phraseOf(e), e.en, e.da].join(' ')).includes(q));
-  $('#res').innerHTML = ['My words', 'B1+', 'B2'].map(l => {
+  $('#res').innerHTML = ['My words', 'B1+', 'B2', REDE].map(l => {
     const x = hits.filter(e => e.level === l);
     return x.length ? `<h2>${l}</h2><ul class="list">${x.map(e => `<li><button data-act="open" data-id="${esc(e.id)}"><span class="ph" lang="de">${esc(e.p1)} <span class="v">${esc(e.p2)}</span></span><br><span class="soft small">${esc(e.en || e.da)}<br>${status(e)}</span></button></li>`).join('')}</ul>` : '';
   }).join('') || '<p class="soft">Nothing found.</p>';
@@ -748,7 +788,11 @@ function saveOwn() {
 const RATES = [[0.7, 'Slow'], [0.9, 'Normal'], [1, 'Fast']];
 function more() {
   const ago = st.exported ? today() - st.exported : null;
+  const step = (k, label) => `<div class="row between"><span>${label}</span><div class="count"><button data-act="count" data-k="${k}" data-d="-1" aria-label="Fewer ${label}" ${st.set[k] <= 0 ? 'disabled' : ''}>−</button><b>${st.set[k]}</b><button data-act="count" data-k="${k}" data-d="1" aria-label="More ${label}" ${st.set[k] >= MAX_NEW ? 'disabled' : ''}>+</button></div></div>`;
+  const extra = Math.round((st.set.verbs + st.set.rede) * 70 / 60);
   show(`<h1>Settings</h1>
+  <section class="card stack"><h2>New cards per day</h2>${step('verbs', 'Verb cards')}${step('rede', 'Redewendungen')}
+    <p class="soft small">These new cards take about ${plural(extra, 'minute')} a day. Reviews come on top.</p></section>
   <section class="card stack"><h2>German voice</h2>
     <div class="seg">${RATES.map(([r, l]) => `<button data-act="speed" data-r="${r}" aria-pressed="${st.set.rate === r}">${l}</button>`).join('')}</div>
     <div class="row between"><span id="auto-l">Read sentences aloud after each answer</span><div class="seg" role="group" aria-labelledby="auto-l"><button style="min-width:60px" data-act="auto" aria-pressed="${st.set.auto}">${st.set.auto ? 'On' : 'Off'}</button></div></div>
@@ -820,11 +864,19 @@ const ACT = {
     const p = document.querySelector('#body .pair'); if (p) p.parentElement.outerHTML = pair(S.e, 'join');
     feedback(ok ? 'right' : 'wrong', '');
   },
+  guess: b => {
+    if (S.res) return;
+    const pick = S.opts[+b.dataset.i], ok = pick === S.right;
+    S.given = pick;
+    document.querySelectorAll('.options button').forEach(x => { x.disabled = true; if (S.opts[+x.dataset.i] === S.right) x.classList.add('right'); });
+    if (!ok) b.classList.add('wrong');
+    feedback(ok ? 'right' : 'wrong', '');
+  },
   tok: b => { S.line.push(+b.dataset.i); drawOrder(); },
   untok: b => { S.line = S.line.filter(i => i !== +b.dataset.i); drawOrder(); },
   key: b => { const i = $('#in'); if (i.readOnly) return; const a = i.selectionStart == null ? i.value.length : i.selectionStart; i.setRangeText(b.dataset.k, a, i.selectionEnd == null ? a : i.selectionEnd, 'end'); i.focus(); },
   mute: () => { S.mute = true; if (synth) synth.cancel(); next(); },
-  skipwrite: () => { S.writes = MAX_WRITE; next(); },
+  skipwrite: () => { if (S.e.rede) S.redeWrite = true; else S.writes = MAX_WRITE; next(); },
   rate: b => { S.res = b.dataset.r; cont(); },
   accept: () => { S.res = 'right'; cont(); },
   view: b => { view = b.dataset.v; wordsScreen(); }, deck: b => { newDeck(b.dataset.v); wordsScreen(); },
@@ -837,6 +889,7 @@ const ACT = {
   saveown: saveOwn,
   del: b => { if (!confirm('Delete this entry and its progress?')) return; st.own = st.own.filter(o => o.id !== b.dataset.id); delete st.prog[b.dataset.id]; tidy(); save(); go('words'); },
   speed: b => { st.set.rate = +b.dataset.r; save(); more(); say('Ich möchte eine Entscheidung treffen.'); },
+  count: b => { const k = b.dataset.k; st.set[k] = Math.min(MAX_NEW, Math.max(0, st.set[k] + +b.dataset.d)); save(); const y = window.scrollY; more(); window.scrollTo(0, y); },
   auto: () => { st.set.auto = !st.set.auto; save(); more(); },
   export: exportBackup, import: () => $('#file').click(),
   copy: async () => { const t = 'Please correct my German sentences and explain the mistakes:\n\n' + st.sent.map(s => `- ${s.text} (${s.phrase})`).join('\n'); try { await navigator.clipboard.writeText(t); toast('Copied'); } catch (e) { toast('Copying was blocked.'); } },

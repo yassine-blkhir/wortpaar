@@ -1,9 +1,9 @@
 /* Offline support.
-   entries.js: newest version from the internet, saved copy when offline. Editing it needs no change here.
+   entries.js and redewendungen.js: newest version from the internet, saved copy when offline. Editing them needs no change here.
    Everything else: saved copy first. After changing app.js, style.css or index.html, raise VERSION. */
-const VERSION = 3;
+const VERSION = 4;
 const CACHE = 'wortpaar-' + VERSION;
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'entries.js', 'manifest.webmanifest',
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'entries.js', 'redewendungen.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
@@ -34,7 +34,7 @@ async function freshEntries(req) {
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.endsWith('/entries.js')) { e.respondWith(freshEntries(e.request)); return; }
+  if (/\/(entries|redewendungen)\.js$/.test(url.pathname)) { e.respondWith(freshEntries(e.request)); return; }
   e.respondWith(caches.open(CACHE).then(async c =>
     (await c.match(e.request, { ignoreSearch: true })) ||
     (e.request.mode === 'navigate' && await c.match('index.html')) ||
