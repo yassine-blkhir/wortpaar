@@ -2,6 +2,7 @@
 /* Wortpaar. Plain JS, no dependencies. Works from Safari 15.4. */
 
 const NEW_PER_DAY = 8, MAX_REVIEWS = 16, MAX_WRITE = 2, SOFT_LIMIT_MIN = 15, KEY = 'wortpaar.v1';
+const QUEUE_KEY = 'wortpaar.queue'; /* when the next automatic try may happen; belongs to this phone, not to the backup */
 const API_KEY = 'wortpaar.gemini'; /* the Gemini key has its own place, so it can never get into a backup */
 const MODEL = 'gemini-3.8-flash', MAX_BATCH = 80, MAX_NEW = 12;
 const REDE = 'Redewendungen', REDE_REVIEWS = 5; /* places in the daily reviews that Redewendungen can always have */
@@ -69,7 +70,13 @@ function clean(raw) {
   const RES = ['right', 'almost', 'wrong'], obj = x => (x && typeof x === 'object' ? x : {});
   const fix = f => (f && VERDICT[f.v] ? { v: f.v, de: str(f.de), why: str(f.why), nat: str(f.nat) } : null);
   for (const a of Array.isArray(raw.ans) ? raw.ans : []) if (a && str(a.id) && str(a.text) && TITLES[a.type])
-    s.ans.push({ id: str(a.id), sid: str(a.sid), eid: str(a.eid), type: a.type, day: num(a.day, today()), phrase: str(a.phrase), en: str(a.en), ask: str(a.ask), want: str(a.want), text: str(a.text), exact: a.exact === true, fix: fix(a.fix) });
+    s.ans.push({ id: str(a.id), sid: str(a.sid), eid: str(a.eid), type: a.type, day: num(a.day, today()), phrase: str(a.phrase), en: str(a.en), ask: str(a.ask), want: str(a.want), text: str(a.text), exact: a.exact === true, fix: fix(a.fix),
+      /* an answer that was on its way when the app closed waits again */
+      s: a.s === 'failed' ? 'failed' : 'pending', tries: num(a.tries, 0), seen: a.seen !== false, local: a.local === true, open: a.open === true });
+  for (const a of s.ans) {
+    if (!a.fix && a.exact && a.want) { a.fix = { v: 'correct', de: a.want, why: '', nat: '' }; a.local = true; } /* from version 4: identical to the card */
+    if (a.fix) a.s = 'corrected';
+  }
   for (const [sid, r] of Object.entries(obj(raw.log))) if (r && Array.isArray(r.items)) {
     const L = s.log[sid] = { day: num(r.day, today()), practice: r.practice === true, base: {}, slow: {}, items: [] };
     for (const i of r.items) if (i && str(i.id) && RES.includes(i.res)) L.items.push({ id: str(i.id), res: i.res, aid: str(i.aid) });
@@ -143,10 +150,12 @@ function rerate(sid, k, res) {
 const waiting = () => st.ans.filter(a => !a.fix);
 /* forgets what is no longer needed; answers that wait for correction are always kept */
 function tidy() {
+  st.ans.filter(a => a.open && !onCard(a)).forEach(settle);
   const need = new Set(waiting().map(a => a.sid));
   if (S) need.add(S.sid);
   for (const sid of Object.keys(st.log)) if (!need.has(sid)) delete st.log[sid];
-  const done = st.ans.filter(a => a.fix), drop = new Set(done.slice(0, Math.max(0, done.length - 100)));
+  const old = l => { const x = st.ans.filter(a => a.fix && a.local === l); return x.slice(0, Math.max(0, x.length - 100)); };
+  const drop = new Set(old(true).concat(old(false)));
   st.ans = st.ans.filter(a => !drop.has(a));
   st.mist = st.mist.filter(m => st.prog[m.id] && st.prog[m.id].ivl < 8);
 }
@@ -213,7 +222,7 @@ let tab = 'home', S = null, scr = '';
 function show(html, name) {
   document.body.classList.toggle('in-session', !!S);
   document.querySelectorAll('#tabs button').forEach(b => { if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
-  scr = '';
+  scr = ''; badge();
   app.className = name || 'stack';
   app.innerHTML = html;
   window.scrollTo(0, 0);
@@ -242,7 +251,7 @@ function home() {
     : `<h2>Done for today</h2><p class="soft">${Object.keys(st.prog).length ? 'Your next reviews come back tomorrow or later.' : 'There are no entries to learn yet.'}</p>
       ${Object.keys(st.prog).length ? '<button class="btn quiet" data-act="practice">Practise 10 more</button>' : ''}`}
   </section>
-  ${waiting().length ? `<section class="card stack"><h2>${plural(waiting().length, 'answer')} to correct</h2><button class="btn quiet" data-act="corrections">Open corrections</button></section>` : ''}
+  <div id="cor">${corBox()}</div>
   <section class="card stack"><h2>Last 7 days</h2><div class="week">${week}</div></section>
   <section class="card stack"><h2>Entries started</h2>
     ${['B1+', 'B2', REDE].filter(total).map(l => `<div><div class="row between small"><span>${l}</span><span class="soft">${learned(l)} of ${total(l)}</span></div><div class="bar"><b style="width:${100 * learned(l) / total(l)}%"></b></div></div>`).join('')}
@@ -371,23 +380,29 @@ function write(e) {
   S.s = everyday(e); S.ask = e.rede ? REDE_PROMPTS[Math.floor(Math.random() * REDE_PROMPTS.length)] : PROMPTS[Math.floor(Math.random() * PROMPTS.length)];
   frame(TITLES.write, `${head(e)}<p><b>${S.ask}</b></p>
     <textarea id="in" rows="3" aria-label="Your sentence" placeholder="Your sentence in German" lang="de" autocapitalize="sentences"></textarea>`,
-    '<button class="btn" data-act="check">Compare</button><button class="link" data-act="skipwrite">Give me a different exercise</button>', true);
+    '<button class="btn" data-act="check">Check</button><button class="link" data-act="skipwrite">Give me a different exercise</button>', true);
 }
 
-/* typed answers are saved at once, before any rating */
+/* The comparison on the phone: extra spaces and the final punctuation do not count, capital letters and umlauts do. */
+const tight = x => x.normalize('NFC').replace(/[’‘]/g, "'").replace(/\s+/g, ' ').replace(/[\s.!?…]+$/, '').trim();
+/* typed answers are saved at once, before anything is sent or rated */
 function keepAnswer(e, val) {
-  const plain = strip(S.s.de), gapped = isGap(S.type);
+  const plain = strip(S.s.de), gapped = isGap(S.type), full = gapped ? S.ask.replace('___', () => val) : val;
+  const good = gapped ? [S.answer].concat(e.alt || []) : S.type === 'write' ? e.s.map(x => strip(x.de)) : [plain];
+  const hit = good.find(x => tight(x) === tight(val));
   S.aid = S.sid + '-' + (++S.answers);
-  S.given = gapped ? S.ask.replace('___', () => val) : val;
-  st.ans.push({ id: S.aid, sid: S.sid, eid: e.id, type: S.type, day: today(), phrase: phraseOf(e), en: e.en || e.da, ask: S.type === 'listen' ? '' : S.ask,
-    want: S.type === 'write' ? '' : plain, text: val.slice(0, 600), exact: S.type !== 'write' && val === (gapped ? S.answer : plain), fix: null });
+  S.given = full;
+  const a = { id: S.aid, sid: S.sid, eid: e.id, type: S.type, day: today(), phrase: phraseOf(e), en: e.en || e.da, ask: S.type === 'listen' ? '' : S.ask,
+    want: S.type === 'write' ? '' : plain, text: val.slice(0, 600), exact: hit !== undefined, fix: null, s: 'pending', tries: 0, seen: false, local: false, open: false };
+  if (a.exact) Object.assign(a, { fix: { v: 'correct', de: gapped ? S.ask.replace('___', () => hit) : hit, why: '', nat: '' }, s: 'corrected', local: true, seen: true });
+  st.ans.push(a);
   save();
 }
 function check() {
   if (S.res) return;
   const e = S.e, input = $('#in'), val = input ? input.value.trim() : '';
   if (input && !val) { toast('Type an answer first.'); return; }
-  if (input) { input.blur(); input.readOnly = true; keepAnswer(e, val); }
+  if (input) { input.blur(); input.readOnly = true; keepAnswer(e, val); S.foot = $('#foot'); S.painted = ''; }
   if (isGap(S.type)) {
     const a = norm(val), other = (e.alt || []).find(x => norm(x) === a), b = other ? a : norm(S.answer);
     let res = 'wrong', extra = '';
@@ -396,7 +411,7 @@ function check() {
       if (!other && S.answer[0] !== S.answer[0].toLowerCase() && val[0] === val[0].toLowerCase()) extra = 'Write it with a capital letter: ' + S.answer;
     } else if (b.length >= 5 && distance(a, b) === 1) { res = 'almost'; extra = `You wrote “${val}”. Check the spelling and the ending.`; }
     else extra = `You wrote “${val}”.`;
-    return feedback(res, extra, true);
+    return judged(res, extra);
   }
   if (S.type === 'order') {
     const ok = S.line.map(i => S.tok[i]).join(' ') === S.tok.join(' ');
@@ -409,32 +424,60 @@ function check() {
     let i = -1;
     const html = esc(strip(S.s.de)).replace(/[\p{L}\p{N}]+/gu, w => { i++; return hit.has(i) ? w : `<span class="miss">${w}</span>`; });
     const res = errors === 0 ? 'right' : errors <= Math.max(1, target.length * 0.2) ? 'almost' : 'wrong';
-    return feedback(res, errors ? 'You missed the underlined words.' : '', true, errors ? html : null);
+    return judged(res, errors ? 'You missed the underlined words.' : '', errors ? html : null);
   }
   if (S.type === 'write') {
     const noun = (e.s[0].de.match(/\[(.+?)\]/) || [])[1];
     const has = !noun || norm(val).includes(norm(noun).slice(0, Math.max(4, norm(noun).length - 2)));
     const checks = [has ? '' : `“${noun}” is missing.`, words(val).length >= 5 ? '' : 'It is very short. Try at least five words next time.', /^[^\p{L}]*\p{Lu}/u.test(val) && /[.!?]["“”]?$/.test(val) ? '' : 'Check the capital letter at the start and the full stop at the end.'].filter(Boolean);
     if (!S.practice || val) { st.sent.unshift({ day: today(), phrase: phraseOf(e), text: val.slice(0, 600) }); save(); }
-    S.res = 'pending'; noSkipNow();
-    $('#foot').innerHTML = `<div class="fb"><h2>Compare with these</h2>${checks.map(c => `<p>${esc(c)}</p>`).join('')}
-      ${e.s.map(s => `<p class="de" lang="de">${marked(s.de)}</p>`).join('')}
-      <p class="soft small">Your sentence is saved. You can have it corrected at the end of the session.</p></div>
-      <p style="margin-bottom:10px"><b>How is yours?</b></p>
-      <div class="rate"><button class="btn quiet" data-act="rate" data-r="wrong">Wrong</button><button class="btn quiet" data-act="rate" data-r="almost">Not sure</button><button class="btn" data-act="rate" data-r="right">Good</button></div>`;
-    $('#foot').scrollIntoView({ block: 'end' });
+    S.local = { checks };
+    S.res = answer(S.aid).fix ? 'right' : 'pending'; noSkipNow();
+    pump(); paint();
   }
 }
+/* A typed answer after Check: first what the phone knows, then the correction as soon as it is there.
+   Draws into S.foot, because that part is put aside while an older card is open. */
+const answer = id => st.ans.find(a => a.id === id);
+const onCard = a => !!S && S.aid === a.id && S.res !== null;
+const onTheWay = a => !a.fix && (a.s === 'sending' || (a.s === 'pending' && Q.busy));
+function paint() {
+  const a = S && S.aid && S.res !== null ? answer(S.aid) : null;
+  if (!a || !S.foot) return;
+  const e = S.e, f = a.fix, own = a.type === 'write', L = S.local, plain = strip(S.s.de), way = onTheWay(a), mine = f && !a.local;
+  const [cls, label] = f ? (a.local ? ['right', 'Richtig!'] : VERDICT[f.v]) : way ? ['', 'Kanchof...'] : own ? ['', 'Saved'] : [S.res, { right: 'Richtig!', almost: 'Almost', wrong: 'Not quite' }[S.res]];
+  const status = f ? '' : way ? '<p class="soft small">You can go on. The correction is saved for you.</p>' : `<p class="soft small">${esc(a.s === 'failed' ? FAILED : 'Your answer is saved. ' + reason())}</p>`;
+  const card = own ? `<p class="soft small">${mine ? 'Examples' : 'Compare with these'}</p>${e.s.map(s => `<p class="de" lang="de">${marked(s.de)}</p>`).join('')}`
+    : `${mine || way ? '<p class="soft small">On the card</p>' : ''}<div class="row between"><p class="de" lang="de">${(!mine && L.html) || marked(S.s.de)}</p>${audioBtn(plain)}</div>`;
+  const html = `<div class="fb fix ${cls}" role="status"><h2>${label}</h2>${mine ? fixLines(shownText(a), f) : (own ? L.checks : [L.extra]).filter(Boolean).map(x => `<p>${esc(x)}</p>`).join('')}
+    ${mine && !own && tight(f.de) === tight(plain) ? '' : card}
+    ${a.type === 'listen' ? translation(e, S.s) : ''}${e.rede && a.type === 'listen' ? `<p>${esc(e.en)}</p>` : ''}
+    ${own ? '' : `<p lang="de"><b>${esc(phraseOf(e))}</b>${e.use ? ' ' + esc(e.use) : ''}</p>`}${status}</div>
+    ${own && !f ? `<p style="margin:14px 0 10px"><b>How is yours?</b></p>
+      <div class="rate"><button class="btn quiet" data-act="rate" data-r="wrong">Wrong</button><button class="btn quiet" data-act="rate" data-r="almost">Not sure</button><button class="btn" data-act="rate" data-r="right">Good</button></div>`
+    : `<button class="btn" style="margin-top:14px" data-act="cont">Continue</button>${!f && S.res !== 'right' ? '<button class="link" data-act="accept">My answer is also correct</button>' : ''}`}`;
+  if (html === S.painted) return;
+  S.painted = html; S.foot.innerHTML = html;
+  if (S.back === null) S.foot.scrollIntoView({ block: 'end' });
+}
 const noSkipNow = () => { const b = $('[data-act="skip"]'); if (b) b.disabled = true; };
-function feedback(res, extra, canOverride, html) {
+function judged(res, extra, html) {
+  const same = !!answer(S.aid).fix;
+  S.res = same ? 'right' : res; S.local = same ? {} : { extra, html }; noSkipNow();
+  document.querySelectorAll('.keys').forEach(x => { x.style.display = 'none'; });
+  pump(); paint();
+  if (st.set.auto && canHear() && !S.mute) say(strip(S.s.de));
+}
+/* exercises without typing: the phone alone knows the answer */
+function feedback(res, extra, canOverride) {
   S.res = res; noSkipNow();
-  document.querySelectorAll('.keys, #ord .bank').forEach(x => { x.style.display = 'none'; });
+  document.querySelectorAll('#ord .bank').forEach(x => { x.style.display = 'none'; });
   document.querySelectorAll('#ord .tok').forEach(x => { x.disabled = true; });
   const e = S.e, label = { right: 'Richtig!', almost: 'Almost', wrong: 'Not quite' }[res], plain = strip(S.s.de);
   $('#foot').innerHTML = `<div class="fb ${res}" role="status"><h2>${label}</h2>${extra ? `<p>${esc(extra)}</p>` : ''}
-    <div class="row between"><p class="de" lang="de">${html || marked(S.s.de)}</p>${audioBtn(plain)}</div>
-    ${['choose', 'listen', 'meaning', 'situation'].includes(S.type) ? translation(e, S.s) : ''}
-    ${e.rede && S.type !== 'complete' ? `<p style="margin-top:6px">${esc(e.en)}</p>` : ''}
+    <div class="row between"><p class="de" lang="de">${marked(S.s.de)}</p>${audioBtn(plain)}</div>
+    ${['choose', 'meaning', 'situation'].includes(S.type) ? translation(e, S.s) : ''}
+    ${e.rede ? `<p style="margin-top:6px">${esc(e.en)}</p>` : ''}
     ${S.type === 'choose' ? '' : `<p style="margin-top:6px" lang="de"><b>${esc(phraseOf(e))}</b>${e.use ? ' ' + esc(e.use) : ''}</p>`}</div>
     <button class="btn" data-act="cont">Continue</button>
     ${canOverride && res !== 'right' ? '<button class="link" data-act="accept">My answer is also correct</button>' : ''}`;
@@ -449,7 +492,7 @@ const addRetry = (h, at) => {
 };
 /* counts the finished step and moves on */
 function commit() {
-  const item = S.q[S.i], h = { item, type: S.type, given: S.given, s: S.s };
+  const item = S.q[S.i], h = { item, type: S.type, given: S.given, s: S.s, aid: S.aid };
   tick();
   if (item.kind !== 'intro') {
     h.k = rateNew(S.sid, S.practice, item.id, S.res, S.aid);
@@ -458,6 +501,8 @@ function commit() {
     S.last = S.type; S.seen[item.id] = S.type; const used = S.e.rede ? S.usedR : S.used; used[S.type] = (used[S.type] || 0) + 1;
     if (S.type === 'write') { if (S.e.rede) S.redeWrite = true; else S.writes++; } /* Redewendungen have their own one per session */
     if (S.res === 'wrong') addRetry(h, S.i + 4);
+    const a = answer(S.aid);
+    if (a && a.open) { settle(a); save(); }
   }
   S.hist = S.hist.filter(x => !(x.skip && x.item === item));
   S.hist.push(h);
@@ -511,9 +556,10 @@ function look(k) {
   if (h.skip) return frame('You skipped this card', `<div class="card">${meaning(e)}</div><p class="soft">${h.again ? 'It is left for another day.' : 'It comes back at the end.'} It has no rating.</p>`,
     `<button class="btn quiet" style="margin-bottom:12px" data-act="undoskip">Answer it now</button>${onward}`);
   if (h.item.kind === 'intro') return frame('Previous card', `<div class="card stack">${head(e)}</div><div class="card">${examples(e)}</div>`, onward);
-  const res = st.log[S.sid].items[h.k].res;
+  const res = st.log[S.sid].items[h.k].res, a = h.aid && answer(h.aid), f = a && !a.local && a.fix;
+  if (f && !a.seen) { a.seen = true; save(); }
   frame(TITLES[h.type], `<div class="card stack">${head(e)}</div>
-    <div class="card stack">${h.given ? `<div><p class="soft small">You answered</p><p class="de" lang="de">${esc(h.given)}</p></div>` : ''}
+    ${f ? `<div class="fb fix ${VERDICT[f.v][0]}"><h2>${VERDICT[f.v][1]}</h2>${fixLines(h.given, f)}</div>` : ''}<div class="card stack">${h.given && !f ? `<div><p class="soft small">You answered</p><p class="de" lang="de">${esc(h.given)}</p>${a && !a.fix ? `<p class="soft small">${esc(onTheWay(a) ? 'Kanchof...' : a.s === 'failed' ? FAILED : reason())}</p>` : ''}</div>` : ''}
     <div><p class="soft small">${h.type === 'write' ? 'Example' : 'On the card'}</p><div class="row between"><p class="de" lang="de">${marked(h.s.de)}</p>${audioBtn(strip(h.s.de))}</div></div></div>`,
     `<p style="margin-bottom:10px"><b>Your rating.</b> <span class="soft">Tap another one to replace it.</span></p>
     <div class="rate" style="margin-bottom:14px">${[['wrong', 'Wrong'], ['almost', 'Not sure'], ['right', 'Good']].map(([r, l]) => `<button class="btn quiet" data-act="rerate" data-r="${r}" aria-pressed="${r === res}">${l}</button>`).join('')}</div>${onward}`);
@@ -530,14 +576,17 @@ function forward(now) {
   app.className = S.stash.cls; app.replaceChildren(...S.stash.nodes);
   S.back = null; S.stash = null; window.scrollTo(0, 0);
 }
+/* the extra round that a wrong answer adds follows the new rating */
+function again(h, res) {
+  const at = h.retry ? S.q.indexOf(h.retry) : -1;
+  if (res === 'wrong') { if (at < 0) addRetry(h, S.i + 3); }
+  else if (at > S.i) { S.q.splice(at, 1); h.retry = null; }
+}
 function changeRating(res) {
   const h = S.hist[S.back];
   if (st.log[S.sid].items[h.k].res === res) return;
   rerate(S.sid, h.k, res); save();
-  /* the extra round that a wrong answer adds follows the new rating */
-  const at = h.retry ? S.q.indexOf(h.retry) : -1;
-  if (res === 'wrong') { if (at < 0) addRetry(h, S.i + 3); }
-  else if (at > S.i) { S.q.splice(at, 1); h.retry = null; }
+  again(h, res);
   look(S.back); toast('Rating replaced');
 }
 
@@ -545,13 +594,13 @@ function finish() {
   const s = S, items = (st.log[s.sid] || { items: [] }).items, right = items.filter(i => i.res !== 'wrong').length;
   const missed = [...new Set(items.filter(i => i.res === 'wrong').map(i => i.id))].map(byId).filter(Boolean);
   S = null; tab = 'home'; tidy(); save();
-  const rest = plan().due.length, n = waiting().length;
+  const rest = plan().due.length;
   show(`<h1>${s.practice ? 'Practice done' : 'Session done'}</h1>
     <section class="card stack"><p>${items.length ? `${right} of ${plural(items.length, 'answer')} right, in ${plural(Math.max(1, Math.round(s.ms / 60000)), 'minute')}.` : 'No answers this time.'}</p>
-    ${n ? `<button class="btn" data-act="correct">Correct my answers (${n})</button>` : ''}
     ${missed.length ? `<h2>Look at these again</h2>${missed.map(e => head(e)).join('')}` : ''}</section>
+    <div id="cor">${corBox()}</div>
     ${rest && !s.practice ? `<button class="btn quiet" data-act="start">Continue (${rest} more due)</button>` : ''}
-    <button class="btn ${n ? 'quiet' : ''}" data-act="tab" data-tab="home">Back to Today</button>`);
+    <button class="btn" data-act="tab" data-tab="home">Back to Today</button>`);
 }
 
 /* ---------- correction with Gemini ---------- */
@@ -573,12 +622,11 @@ const items = list => list.map((a, i) => {
   o.answer = a.text; return o;
 });
 const getKey = () => { try { return localStorage.getItem(API_KEY) || ''; } catch (e) { return ''; } };
-const problem = (text, settings) => Object.assign(new Error(text), { shown: true, settings: !!settings });
+/* kind: stop = only the user can fix it, day and limit = free limit, busy = Google has trouble, bad = unusable reply, offline = no answer at all */
+const problem = (kind, text, wait) => Object.assign(new Error(text), { kind, wait: wait || 0 });
 
 async function askGemini(list) {
-  const key = getKey(), model = st.set.model, ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 120000);
-  if (!key) throw problem('There is no Gemini API key on this phone yet. Add it in Settings.', true);
-  if (navigator.onLine === false) throw problem('You are offline. Try again when you have internet.');
+  const key = getKey(), model = st.set.model, ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000 + 1500 * list.length);
   const text = { type: 'STRING' };
   let r, body;
   try {
@@ -594,7 +642,7 @@ async function askGemini(list) {
       })
     });
     body = await r.text();
-  } catch (e) { throw problem(ctl.signal.aborted ? 'Gemini took too long to answer. Try again.' : 'Could not reach Gemini. Check your internet and try again.'); }
+  } catch (e) { throw ctl.signal.aborted ? problem('busy', 'Gemini took too long to answer.') : problem('offline', 'No connection to Gemini.'); }
   finally { clearTimeout(timer); }
   let data = null;
   try { data = JSON.parse(body); } catch (e) { /* handled below */ }
@@ -602,57 +650,137 @@ async function askGemini(list) {
   const c = data && data.candidates && data.candidates[0], parts = (c && c.content && c.content.parts) || [];
   let out = null;
   try { out = JSON.parse(parts.filter(p => !p.thought).map(p => p.text || '').join('')); } catch (e) { /* handled below */ }
-  if (!Array.isArray(out)) throw problem('Gemini’s reply could not be used. Try again.');
+  if (!Array.isArray(out)) throw problem('bad', 'Gemini’s reply could not be used.');
   return out;
 }
 function refused(status, data, key, model) {
   const err = ((Array.isArray(data) ? data[0] : data) || {}).error || {}, det = Array.isArray(err.details) ? err.details : [], all = JSON.stringify(det);
   const said = err.message ? ' Google says: ' + String(err.message).split(key).join('(key)').slice(0, 250) : '';
-  if (/API_KEY/.test(all) || status === 401) return problem('Google did not accept your API key. Check it in Settings. A new key can need a minute before it works.', true);
-  if (status === 403) return problem('Google refused this key.' + said, true);
-  if (status === 404) return problem(`Google does not know the model “${model}”. Change the name in Settings.`, true);
+  if (/API_KEY/.test(all) || status === 401 || (status === 400 && /api key/i.test(said))) return problem('stop', 'Google did not accept your API key. Check it in Settings. A new key can need a minute before it works.');
+  if (status === 403) return problem('stop', 'Google refused this key.' + said);
+  if (status === 404) return problem('stop', `Google does not know the model “${model}”. Change the name in Settings.`);
   if (status === 429) {
-    const wait = det.map(d => parseFloat(d && d.retryDelay)).find(x => x > 0);
-    return problem('You reached Gemini’s free limit. ' + (/PerDay/i.test(all) ? 'Try again tomorrow.' : wait ? `Try again in ${plural(Math.ceil(wait), 'second')}.` : 'Try again later.'));
+    if (/PerDay/i.test(all) || err.code === 'quota_exceeded' || /per day|daily/i.test(said)) return problem('day', 'Today’s free Gemini limit is used up.');
+    return problem('limit', 'You reached Gemini’s free limit.', 1000 * (det.map(d => parseFloat(d && d.retryDelay)).find(x => x > 0) || 0));
   }
-  if (status >= 500) return problem('Gemini is overloaded right now. Try again in a few minutes.');
-  return problem(`Google refused the request (${status}).` + said);
+  if (status >= 500 || status === 408) return problem('busy', 'Gemini is overloaded right now.');
+  return problem('stop', `Google refused the request (${status}).` + said);
 }
 
-let C = { busy: false, err: null, batch: [] };
-async function correct() {
-  if (C.busy) return corrections();
-  const list = waiting().slice(0, MAX_BATCH);
-  if (!list.length) return corrections();
-  C = { busy: true, err: null, batch: [] }; corrections();
+/* ---------- the queue ----------
+   Every typed answer is saved as pending before anything is sent. One request at a time; everything that is pending goes together.
+   It runs after Check, when the app opens, comes back to the front or gets internet, and when a waiting time is over. */
+const FAILED = 'Gemini could not correct this answer. Tap “Correct my answers” to try again.';
+const WAIT = { limit: [30e3, 36e5], busy: [1e4, 18e5], bad: [1e4, 18e5], offline: [5e3, 3e5] }; /* first and longest delay */
+const Q = { busy: false, timer: 0, kind: '', text: '', until: 0, n: 0, size: MAX_BATCH };
+try {
+  const q = JSON.parse(localStorage.getItem(QUEUE_KEY)) || {};
+  if (['stop', 'day', 'limit', 'busy', 'bad', 'offline'].includes(q.kind)) Object.assign(Q, { kind: q.kind, text: String(q.text || '').slice(0, 600), until: +q.until || 0, n: +q.n || 0, size: Math.min(MAX_BATCH, Math.max(1, +q.size || MAX_BATCH)) });
+} catch (e) { /* starts fresh */ }
+const keepQueue = () => { try { localStorage.setItem(QUEUE_KEY, JSON.stringify({ kind: Q.kind, text: Q.text, until: Q.until, n: Q.n, size: Q.size })); } catch (e) { /* only the waiting time is lost */ } };
+const calm = () => { Object.assign(Q, { kind: '', text: '', until: 0, n: 0 }); keepQueue(); };
+/* Google starts a new day at midnight in California. Five minutes later is safe. */
+function googleTomorrow() {
+  const p = {}; new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: 'numeric', minute: 'numeric' }).formatToParts(new Date()).forEach(x => { p[x.type] = +x.value; });
+  return Date.now() + (1445 - p.hour * 60 - p.minute) * 6e4;
+}
+function hold(e) {
+  Q.n = Q.kind === e.kind ? Q.n + 1 : 1; Q.kind = e.kind; Q.text = e.message;
+  if (e.kind === 'stop') Q.until = 0;
+  else if (e.kind === 'day') Q.until = googleTomorrow();
+  else { const [first, most] = WAIT[e.kind]; Q.until = Date.now() + Math.max(e.wait, Math.min(most, first * Math.pow(2, Q.n - 1))) * (1 + Math.random() * 0.2); }
+  keepQueue();
+}
+const clock = t => { const d = new Date(t), far = d.toDateString() !== new Date().toDateString(); return (far ? 'tomorrow at ' : 'at ') + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+/* why answers are waiting, in one or two sentences */
+function reason() {
+  if (!getKey()) return 'Add your Gemini API key in Settings to have it corrected.';
+  if (Q.kind === 'stop') return Q.text;
+  if (Q.kind === 'offline') return 'No connection to Gemini. It is sent when you are online and Wortpaar is open.';
+  return Q.kind ? `${Q.text} The next try is ${clock(Q.until)}, or when you next open Wortpaar after that.` : 'It is sent in a moment.';
+}
+/* how: '' after Check or a waiting time, 'wake' when the connection may be back, 'manual' from the button */
+async function pump(how) {
+  if (Q.busy) return;
+  clearTimeout(Q.timer);
+  if (how === 'manual') { st.ans.forEach(a => { if (a.s === 'failed') { a.s = 'pending'; a.tries = 0; } }); save(); }
+  if (!getKey() || !st.ans.some(a => a.s === 'pending')) return refresh();
+  if (Q.until > Date.now() + 26 * 36e5) Q.until = 0; /* the clock of the phone was changed */
+  if (how !== 'manual' && Q.kind) {
+    if (Q.kind === 'stop') return refresh();
+    const left = Q.until - Date.now();
+    if (left > 0 && Q.kind !== 'offline') { Q.timer = setTimeout(pump, left + 50); return refresh(); }
+  }
+  const list = st.ans.filter(a => a.s === 'pending').slice(0, Q.size), ids = new Set(list.map(a => a.id));
+  list.forEach(a => { a.s = 'sending'; });
+  Q.busy = true; save(); refresh();
+  let got = [];
   try {
-    const got = applyFixes(list, await askGemini(list));
-    C.batch = got;
-    if (!got.length) C.err = problem('Gemini’s reply could not be used. Try again.');
-    else if (got.length < list.length) C.err = problem(`Gemini skipped ${plural(list.length - got.length, 'answer')}.`);
-  } catch (e) { C.err = e.shown ? e : problem('Something went wrong. Try again.'); }
-  C.busy = false;
-  if (scr === 'corrections') corrections();
-  else if (C.batch.length) toast('Your corrections are ready on the Today tab.');
+    got = applyFixes(list, await askGemini(list));
+    if (!got.length) throw problem('bad', 'Gemini’s reply could not be used.');
+    calm(); Q.size = Math.min(MAX_BATCH, Q.size * 2);
+    st.ans.forEach(a => { if (ids.has(a.id) && !a.fix && ++a.tries >= 3) a.s = 'failed'; });
+  } catch (e) {
+    /* an unusable reply: smaller groups, so that one difficult answer cannot block the others */
+    if (e.kind === 'bad') { if (list.length > 1) Q.size = Math.ceil(list.length / 2); else st.ans.forEach(a => { if (ids.has(a.id) && ++a.tries >= 2) a.s = 'failed'; }); }
+    hold(e.kind ? e : problem('bad', 'Something went wrong.'));
+  }
+  st.ans.forEach(a => { if (a.s === 'sending') a.s = 'pending'; });
+  Q.busy = false; save(); refresh(got);
+  if (got.length && !S && scr !== 'corrections') toast(plural(got.length, 'new correction') + ' ready.');
+  if (!st.ans.some(a => a.s === 'pending')) { if (Q.kind === 'bad') { calm(); refresh(); } return; }
+  if (Q.kind === 'stop') return;
+  if (Q.kind) Q.timer = setTimeout(pump, Math.max(0, Q.until - Date.now()) + 50); else pump();
 }
 function applyFixes(list, out) {
   const done = [], str = x => (typeof x === 'string' ? x.trim().slice(0, 600) : '');
   list.forEach((l, i) => {
     const a = st.ans.find(x => x.id === l.id && !x.fix), f = out.find(x => x && String(x.id) === String(i + 1));
     if (!a || !f || !VERDICT[f.verdict] || !str(f.corrected)) return;
-    /* identical to the card: never marked as a mistake */
-    a.fix = { v: a.exact ? 'correct' : f.verdict, de: a.exact ? a.want : str(f.corrected), why: a.exact && f.verdict !== 'correct' ? '' : str(f.reason), nat: str(f.natural) };
+    a.fix = { v: f.verdict, de: str(f.corrected), why: str(f.reason), nat: str(f.natural) };
+    a.s = 'corrected'; a.seen = false; a.open = true;
     done.push(a.id);
-    const L = st.log[a.sid], k = L ? L.items.findIndex(x => x.aid === a.id) : -1, wrong = a.fix.v === 'wrong';
-    if (k >= 0) rerate(a.sid, k, VERDICT[a.fix.v][0]);
-    const p = st.prog[a.eid];
-    if (wrong && p) {
-      if (p.ivl > 1) st.prog[a.eid] = step(p, 'wrong', false, today());
-      st.mist.unshift({ id: a.eid, day: a.day, text: shownText(a), de: a.fix.de, why: a.fix.why, nat: a.fix.nat });
-    }
+    if (onCard(a)) { S.res = VERDICT[f.verdict][0]; a.seen = S.back === null && !document.hidden; } /* still on the screen: it counts once, with Continue */
+    else settle(a);
   });
-  tidy(); save();
+  if (!S) tidy();
+  save();
   return done;
+}
+/* the correction replaces the rating of its answer; exactly once for every answer */
+function settle(a) {
+  a.open = false;
+  const res = VERDICT[a.fix.v][0], L = st.log[a.sid], k = L ? L.items.findIndex(x => x.aid === a.id) : -1;
+  if (k >= 0) rerate(a.sid, k, res);
+  const h = S && S.sid === a.sid && S.hist.find(x => x.aid === a.id);
+  if (h) again(h, res);
+  /* a new card whose session was closed before Continue: the wrong answer is its first rating */
+  if (res === 'wrong' && !st.prog[a.eid] && byId(a.eid)) st.prog[a.eid] = step(null, 'wrong', false, today());
+  const p = st.prog[a.eid];
+  if (res === 'wrong' && p) {
+    if (p.ivl > 1) st.prog[a.eid] = step(p, 'wrong', false, today());
+    st.mist.unshift({ id: a.eid, day: a.day, text: shownText(a), de: a.fix.de, why: a.fix.why, nat: a.fix.nat });
+  }
+}
+/* brings everything on the screen that shows the queue up to date */
+const fresh = () => st.ans.filter(a => a.fix && !a.seen);
+const counts = () => [fresh().length && fresh().length + ' new', waiting().length && waiting().length + ' waiting'].filter(Boolean).join(', ');
+function badge() { const b = $('#badge'), c = counts(); b.textContent = c; b.hidden = !c; }
+function refresh(got) {
+  badge();
+  const c = $('#cor'); if (c) c.innerHTML = corBox();
+  if (scr === 'corrections') { const y = window.scrollY; corrections(); window.scrollTo(0, y); }
+  if (!S) return;
+  paint();
+  if (S.back !== null && got && got.includes(S.hist[S.back].aid)) look(S.back);
+}
+const why = () => !Q.busy && getKey() && !st.ans.some(a => a.s === 'pending') ? '' : `<p class="soft" role="status">${Q.busy ? 'Kanchof...' : esc(reason().replace('have it corrected', 'have them corrected').replace('It is sent', 'They are sent'))}</p>${!Q.busy && (!getKey() || Q.kind === 'stop') ? '<button class="link" data-act="tab" data-tab="more">Open Settings</button>' : ''}`;
+function corBox() {
+  const w = waiting().length, n = fresh().length;
+  if (!w && !n) return st.ans.some(a => a.fix && !a.local) ? '<button class="link" data-act="corrections">Open corrections</button>' : '';
+  return `<section class="card stack"><h2>Corrections: ${counts()}</h2>${w ? why() : ''}
+    ${w ? `<button class="btn quiet" data-act="correct" ${Q.busy ? 'disabled' : ''}>Correct my answers (${w})</button>` : ''}
+    <button class="btn quiet" data-act="corrections">Open corrections</button></section>`;
 }
 const shownText = a => (isGap(a.type) ? a.ask.replace('___', () => a.text) : a.text);
 const fixLines = (text, f) => `<p class="soft small">You wrote</p><p class="de" lang="de">${esc(text)}</p>
@@ -660,18 +788,20 @@ const fixLines = (text, f) => `<p class="soft small">You wrote</p><p class="de" 
   ${f.why ? `<p class="why">${esc(f.why)}</p>` : ''}${f.nat ? `<p class="soft small">More natural</p><p class="de" lang="de">${esc(f.nat)}</p>` : ''}`;
 const fixCard = a => `<div class="fb fix ${VERDICT[a.fix.v][0]}"><h2>${VERDICT[a.fix.v][1]}</h2><p class="small"><span lang="de">${esc(a.phrase)}</span>, ${TITLES[a.type].toLowerCase()}</p>${fixLines(shownText(a), a.fix)}</div>`;
 
+let batch = new Set(); /* corrections that are new on this visit */
 function corrections() {
-  const w = waiting(), now = st.ans.filter(a => a.fix && C.batch.includes(a.id)), old = st.ans.filter(a => a.fix && !C.batch.includes(a.id)).reverse().slice(0, 30);
+  const unseen = fresh(); unseen.forEach(a => { batch.add(a.id); a.seen = true; });
+  if (unseen.length) save();
+  const w = waiting(), done = st.ans.filter(a => a.fix && !a.local).reverse(), now = done.filter(a => batch.has(a.id)), old = done.filter(a => !batch.has(a.id)).slice(0, 30);
   show(`<button class="link" data-act="tab" data-tab="home">‹ Today</button><h1>Corrections</h1>
-    ${C.err ? `<div class="note" role="alert"><p>${esc(C.err.message)}</p>${w.length ? '<p>Your answers are saved.</p>' : ''}${C.err.settings ? '<button class="link" data-act="tab" data-tab="more">Open Settings</button>' : ''}</div>` : ''}
-    ${w.length ? `<section class="card stack"><h2>${plural(w.length, 'answer')} to correct</h2>
-      <button class="btn" data-act="correct" ${C.busy ? 'disabled' : ''}>${C.busy ? 'Correcting…' : C.err ? 'Try again' : 'Correct my answers'}</button>
+    ${w.length ? `<section class="card stack"><h2>${w.length} waiting</h2>${why()}
+      <button class="btn" data-act="correct" ${Q.busy ? 'disabled' : ''}>Correct my answers</button>
       <button class="btn quiet" data-act="copyclaude">Copy for Claude</button>
-      <ul class="plain">${w.map(a => `<li><p class="de" lang="de">${esc(shownText(a))}</p><p class="soft small"><span lang="de">${esc(a.phrase)}</span>, ${TITLES[a.type].toLowerCase()}</p></li>`).join('')}</ul>
-      ${C.busy ? '' : '<button class="link danger" data-act="dropwaiting">Remove these answers</button>'}</section>` : ''}
-    ${now.map(fixCard).join('')}
+      <ul class="plain">${w.map(a => `<li><p class="de" lang="de">${esc(shownText(a))}</p><p class="soft small"><span lang="de">${esc(a.phrase)}</span>, ${TITLES[a.type].toLowerCase()}</p>${a.s === 'failed' ? `<p class="small">${FAILED}</p>` : ''}</li>`).join('')}</ul>
+      ${Q.busy ? '' : '<button class="link danger" data-act="dropwaiting">Remove these answers</button>'}</section>` : ''}
+    ${now.length ? `<h2>New</h2>${now.map(fixCard).join('')}` : ''}
     ${old.length ? `<h2>Earlier</h2>${old.map(fixCard).join('')}` : ''}
-    ${!w.length && !now.length && !old.length ? '<p class="soft">Sentences and words you type in a session appear here.</p>' : ''}`);
+    ${!w.length && !done.length ? '<p class="soft">Sentences and words you type in a session appear here. Answers identical to the card are not listed.</p>' : ''}`);
   scr = 'corrections';
 }
 async function copyText(t) {
@@ -805,6 +935,7 @@ function more() {
     <button class="btn" data-act="savegem">Save</button>
     ${getKey() ? '<button class="btn quiet danger" data-act="dropkey">Remove the key from this phone</button>' : ''}
     <p class="soft small"><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get a free key from Google AI Studio</a>. The key stays on this phone and is never in a backup.</p>
+    <p class="soft small">What you type is sent to Google when you press Check, unless it is identical to the card.</p>
     <p class="soft small">With a free key, Google may use what you write to improve its products, and people may read it. Leave out private details.</p></section>
   <section class="card stack"><h2>Backup</h2>
     <p class="soft">${ago === null ? 'No backup yet.' : ago === 0 ? 'Last backup: today.' : `Last backup: ${plural(ago, 'day')} ago.`} The file holds your progress, your own words, your answers and your corrections. It never holds your API key.</p>
@@ -829,9 +960,9 @@ async function importBackup(file) {
   try { data = clean(JSON.parse(await file.text())); } catch (e) { /* handled below */ }
   if (!data) return toast('This is not a Wortpaar backup file. Nothing was changed.');
   if (!confirm(`This backup has ${Object.keys(data.prog).length} started entries, ${data.own.length} own words and ${data.sent.length} sentences.\n\nIt replaces everything on this phone now.`)) return;
-  const old = st; st = data; C.batch = []; C.err = null; D = null;
+  const old = st; st = data; batch = new Set(); D = null;
   if (!save()) { st = old; return; }
-  go('home'); toast('Backup imported');
+  go('home'); toast('Backup imported'); pump('wake');
 }
 
 /* ---------- events ---------- */
@@ -842,18 +973,18 @@ const ACT = {
   quit: () => { if (!confirm('End this session? Your answers so far are saved.')) return; if (synth) synth.cancel(); if (S.res && S.res !== 'pending') commit(); if (S.answers || S.hist.some(h => h.type)) finish(); else go('home'); },
   cont, check, goon: () => next(), finish,
   skip, prev: previous, fwd: () => forward(), undoskip: undoSkip, rerate: b => changeRating(b.dataset.r),
-  correct, corrections: () => { C.err = null; corrections(); },
+  correct: () => { pump('manual'); if (scr !== 'corrections') { batch = new Set(); corrections(); } }, corrections: () => { batch = new Set(); corrections(); },
   copyclaude: async () => { toast(await copyText(claudeText(waiting())) ? 'Copied. Paste it into Claude.' : 'Copying was blocked.'); },
-  dropwaiting: () => { if (!confirm('Remove the answers that wait for correction? Your progress stays.')) return; st.ans = st.ans.filter(a => a.fix); C.err = null; tidy(); save(); corrections(); },
+  dropwaiting: () => { if (!confirm('Remove the answers that wait for correction? Your progress stays.')) return; st.ans = st.ans.filter(a => a.fix); tidy(); save(); corrections(); },
   practisemist: () => startSession(shuffle([...new Set(st.mist.map(m => m.id))]).filter(byId).slice(0, 10).map(id => ({ kind: 'review', id })), true),
   savegem: () => {
     const k = $('#g-key').value.trim(), typed = $('#g-model').value.trim(), m = typed ? modelName(typed) : MODEL;
     if (k && !/^[\w.\-]{20,300}$/.test(k)) return toast('This does not look like an API key. Copy it again.');
     if (!m) return toast('This model name has characters that are not allowed.');
     if (k) try { localStorage.setItem(API_KEY, k); } catch (e) { return toast('The key could not be saved.'); }
-    st.set.model = m; C.err = null; if (save()) toast('Saved'); more();
+    st.set.model = m; if (save()) toast('Saved'); calm(); more(); pump();
   },
-  dropkey: () => { if (!confirm('Remove the API key from this phone?')) return; localStorage.removeItem(API_KEY); more(); toast('Key removed'); },
+  dropkey: () => { if (!confirm('Remove the API key from this phone?')) return; localStorage.removeItem(API_KEY); calm(); more(); toast('Key removed'); },
   say: b => say(b.dataset.text), slow: b => say(b.dataset.text, 0.6),
   pick: b => {
     if (S.res) return;
@@ -911,8 +1042,12 @@ document.addEventListener('visibilitychange', () => {
   if (S) S.t0 = Date.now();
   else if (shownDay !== today() && tab === 'home') home();
   shownDay = today();
+  pump('wake');
 });
+window.addEventListener('online', () => pump('wake'));
+window.addEventListener('pageshow', ev => { if (ev.persisted) pump('wake'); });
 
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
 home();
+pump('wake'); /* answers that were on their way when the app closed are pending again */

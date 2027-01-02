@@ -1,7 +1,7 @@
 /* Offline support.
    entries.js and redewendungen.js: newest version from the internet, saved copy when offline. Editing them needs no change here.
    Everything else: saved copy first. After changing app.js, style.css or index.html, raise VERSION. */
-const VERSION = 4;
+const VERSION = 5;
 const CACHE = 'wortpaar-' + VERSION;
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'entries.js', 'redewendungen.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png'];
